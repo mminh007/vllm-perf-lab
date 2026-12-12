@@ -1,0 +1,35 @@
+# Python & Environment
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.env
+.venv/
+env/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Raw Experiment Artifacts, Weights & GPU Profiles
+results/
+**/profiles/
+*.parquet
+*.nsys-rep
+*.qdrep
+*.ncu-rep
+*.sqlite
+*.pt
+*.bin
+*.safetensors
+*.onnx
+*.plan
+*.log
+
+# AI Agent & Local Dev Workflow (project-init)
+.dev/
+AGENTS.md
+.agents/
