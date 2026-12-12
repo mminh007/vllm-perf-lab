@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 
 from lab.calibration import probe_capabilities, run_hardware_calibration
+from lab.report import generate_experiment_report
 from lab.runners.offline import run_offline_experiment
 from lab.spec import expand_sweep, load_spec
 from lab.store import RunStore
@@ -30,6 +31,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_probe = sub.add_parser("probe", help="Probe Vast.ai profiler and NVML permissions (Exp 0.2)")
     p_probe.add_argument("--out", type=Path, default=Path("results/0.2/capabilities.json"))
+
+    p_rep = sub.add_parser("report", help="Generate Predict-vs-Measured Markdown report")
+    p_rep.add_argument("spec", type=Path)
+    p_rep.add_argument("--results-dir", type=Path, default=Path("results"))
+    p_rep.add_argument("--calibration", type=Path, default=Path("results/0.1/calibration.json"))
+    p_rep.add_argument("--out", type=Path, required=True)
 
     return parser
 
@@ -64,6 +71,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "probe":
         rep = probe_capabilities(args.out)
         print(f"Probe saved to {args.out}: nsys={rep.nsys_available}, ncu_ok={rep.ncu_counters_permitted}")
+        return 0
+
+    if args.command == "report":
+        out = generate_experiment_report(args.spec, args.results_dir, args.calibration, args.out)
+        print(f"Report written to {out}")
         return 0
 
     return 2

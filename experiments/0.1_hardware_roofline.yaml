@@ -1,0 +1,24 @@
+id: "0.1"
+question: "What are the sustained VRAM bandwidth, FP16 Tensor Core TFLOPS (FP32-acc and FP16-acc), and PCIe H2D/D2H bandwidth on this Vast.ai RTX 3090?"
+hypothesis: "Sustained GDDR6X bandwidth reaches ~830-880 GB/s (<936 spec) and FP16 FP32-accumulate GEMM reaches ~62-67 TFLOPS (<71 spec) under power limit."
+mode: offline
+model: calibration-microbench
+engine_args:
+  sustained_seconds: 3.0
+  matmul_sizes: [2048, 4096, 8192]
+workload:
+  dataset: synthetic
+  prompt_len: 1
+  output_len: 1
+  num_requests: 1
+  concurrency: 1
+repeats: 1
+warmup: 1
+collectors:
+  client: false
+  server_metrics: false
+  step_trace: false
+  gpu_nvml: true
+prediction:
+  fn: run_hardware_calibration
+  params: {}

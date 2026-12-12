@@ -1,0 +1,36 @@
+id: "B1"
+question: "What is the single-stream decode ceiling and achieved roofline percentage across FP16, AWQ, and GPTQ-Int4 as context length increases?"
+hypothesis: "TPOT matches (weight_bytes + mid_context * kv_bytes_per_token) / calibrated_vram_bw_gbs within ±20%, with slope proportional to 56 KiB/token."
+mode: offline
+model: Qwen/Qwen2.5-7B-Instruct
+engine_args:
+  max_model_len: 2048
+  max_num_seqs: 16
+  max_num_batched_tokens: 2048
+  gpu_memory_utilization: 0.90
+sweep:
+  model:
+    - Qwen/Qwen2.5-7B-Instruct
+    - Qwen/Qwen2.5-7B-Instruct-AWQ
+    - Qwen/Qwen2.5-7B-Instruct-GPTQ-Int4
+  workload.prompt_len:
+    - 128
+    - 512
+    - 1536
+workload:
+  dataset: synthetic
+  prompt_len: 128
+  output_len: 128
+  num_requests: 1
+  concurrency: 1
+  arrival_mode: offline_batch
+repeats: 5
+warmup: 2
+collectors:
+  client: true
+  server_metrics: false
+  step_trace: false
+  gpu_nvml: true
+prediction:
+  fn: predict_decode_step_ms
+  params: {}

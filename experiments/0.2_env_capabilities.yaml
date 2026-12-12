@@ -1,0 +1,22 @@
+id: "0.2"
+question: "Which GPU profiling tools and hardware counters (nsys, ncu, DCGM, NVML power limit) are permitted inside this Vast.ai container?"
+hypothesis: "NVML polling and nsys tracing work inside the container, whereas ncu and DCGM hardware counters may be restricted without host capabilities."
+mode: offline
+model: capability-probe
+engine_args: {}
+workload:
+  dataset: synthetic
+  prompt_len: 1
+  output_len: 1
+  num_requests: 1
+  concurrency: 1
+repeats: 1
+warmup: 0
+collectors:
+  client: false
+  server_metrics: false
+  step_trace: false
+  gpu_nvml: true
+prediction:
+  fn: probe_capabilities
+  params: {}
