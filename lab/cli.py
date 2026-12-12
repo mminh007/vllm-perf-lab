@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from lab.calibration import probe_capabilities, run_hardware_calibration
 from lab.runners.offline import run_offline_experiment
 from lab.spec import expand_sweep, load_spec
 from lab.store import RunStore
@@ -22,6 +23,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("spec", type=Path)
     p_run.add_argument("--results-dir", type=Path, default=Path("results"))
     p_run.add_argument("--no-resume", action="store_true")
+
+    p_cal = sub.add_parser("calibrate", help="Run sustained GPU roofline calibration (Exp 0.1)")
+    p_cal.add_argument("--out", type=Path, default=Path("results/0.1/calibration.json"))
+    p_cal.add_argument("--sustained-seconds", type=float, default=3.0)
+
+    p_probe = sub.add_parser("probe", help="Probe Vast.ai profiler and NVML permissions (Exp 0.2)")
+    p_probe.add_argument("--out", type=Path, default=Path("results/0.2/capabilities.json"))
 
     return parser
 
@@ -43,6 +51,20 @@ def main(argv: list[str] | None = None) -> int:
         ok_cnt = sum(1 for s in statuses if s.valid)
         print(f"Completed {len(statuses)} sweep point(s): {ok_cnt} valid")
         return 0 if ok_cnt > 0 or all(s.status == "oom" for s in statuses) else 1
+
+    if args.command == "calibrate":
+        cal = run_hardware_calibration(args.out, sustained_seconds=args.sustained_seconds)
+        print(
+            f"Calibrated: BW={cal.vram_bw_gbs:.1f} GB/s, "
+            f"FP32acc={cal.fp16_fp32acc_tflops:.1f} TFLOPS, "
+            f"Ridge={cal.ridge_point_flops_per_byte:.1f} F/B"
+        )
+        return 0
+
+    if args.command == "probe":
+        rep = probe_capabilities(args.out)
+        print(f"Probe saved to {args.out}: nsys={rep.nsys_available}, ncu_ok={rep.ncu_counters_permitted}")
+        return 0
 
     return 2
 

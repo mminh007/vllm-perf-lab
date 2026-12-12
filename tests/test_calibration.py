@@ -1,0 +1,40 @@
+from pathlib import Path
+from lab.calibration import (
+    compute_gemm_tflops,
+    compute_transfer_gbs,
+    probe_capabilities,
+)
+from lab.prediction import HardwareCalibration
+
+
+def test_gemm_tflops_and_bandwidth_math() -> None:
+    # 4096x4096x4096 GEMM = 2 * 4096^3 = 137,438,953,472 FLOPs; at 2.114 ms -> ~65.0 TFLOPS
+    tflops = compute_gemm_tflops(m=4096, n=4096, k=4096, elapsed_s=0.002114445)
+    assert round(tflops, 1) == 65.0
+    # 2 GiB transferred in 2.5 ms -> ~859.0 GB/s
+    gbs = compute_transfer_gbs(total_bytes=2 * 1024**3, elapsed_s=0.0025)
+    assert round(gbs, 1) == 859.0
+
+
+def test_hardware_calibration_json_roundtrip(tmp_path: Path) -> None:
+    cal = HardwareCalibration(
+        vram_total_bytes=24 * 1024**3,
+        vram_bw_gbs=858.4,
+        fp16_fp32acc_tflops=64.8,
+        fp16_fp16acc_tflops=127.2,
+        pcie_h2d_pinned_gbs=12.4,
+        pcie_d2h_pinned_gbs=11.9,
+        pcie_h2d_pageable_gbs=5.8,
+    )
+    out = tmp_path / "calibration.json"
+    cal.to_json(out)
+    loaded = HardwareCalibration.from_json(out)
+    assert loaded == cal
+
+
+def test_capability_probe_runs_safely_without_nvidia_tools(tmp_path: Path) -> None:
+    out = tmp_path / "cap.json"
+    rep = probe_capabilities(output_path=out)
+    assert out.exists()
+    assert isinstance(rep.nsys_available, bool)
+    assert isinstance(rep.ncu_counters_permitted, bool)
