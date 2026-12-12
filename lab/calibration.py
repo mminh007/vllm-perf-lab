@@ -10,6 +10,7 @@ import subprocess
 import time
 from typing import Any
 
+from lab.env_fingerprint import collect_env_fingerprint
 from lab.prediction import HardwareCalibration
 
 
@@ -76,19 +77,42 @@ def probe_capabilities(output_path: Path | None = None) -> CapabilityReport:
         notes.append("nsys binary not found in PATH")
 
     if ncu_available:
-        rc, out = _run_cmd([str(ncu_bin), "--query-metrics", "--chip", "ga102"])
-        if rc == 0 and "ERR_NVGPUCTRPERM" not in out:
-            ncu_permitted = True
-            notes.append("ncu binary available and metrics query succeeded")
+        # Check kernel profiling parameter directly and test live counter collection if Python+CUDA exist.
+        rm_admin_only = None
+        params_path = Path("/proc/driver/nvidia/params")
+        if params_path.exists():
+            for line in params_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "RmProfilingAdminOnly" in line:
+                    rm_admin_only = line.strip()
+                    notes.append(f"nvidia driver param: {rm_admin_only}")
+        if rm_admin_only and rm_admin_only.endswith(": 1"):
+            ncu_permitted = False
+            notes.append("ncu counters blocked (RmProfilingAdminOnly: 1)")
         else:
-            notes.append(f"ncu counter probe returned rc={rc}: {out[:160]}")
+            rc, out = _run_cmd(
+                [
+                    str(ncu_bin),
+                    "--metrics",
+                    "sm__cycles_elapsed.sum",
+                    "--launch-count",
+                    "1",
+                    "python3",
+                    "-c",
+                    "import torch; a=torch.ones(64,64,device='cuda'); torch.matmul(a,a)",
+                ]
+            )
+            if rc == 0 and "ERR_NVGPUCTRPERM" not in out and "sm__cycles_elapsed.sum" in out:
+                ncu_permitted = True
+                notes.append("ncu live kernel counter probe succeeded")
+            else:
+                notes.append(f"ncu counter probe returned rc={rc}: {out[:160]}")
     else:
         notes.append("ncu binary not found in PATH")
 
     if dcgmi_bin is not None:
-        rc, out = _run_cmd([str(dcgmi_bin), "discovery", "-l"])
-        dcgmi_permitted = rc == 0 and "permission" not in out.lower()
-        notes.append(f"dcgmi discovery rc={rc}")
+        rc, out = _run_cmd([str(dcgmi_bin), "dmon", "-e", "1001", "-c", "1"])
+        dcgmi_permitted = rc == 0 and "permission" not in out.lower() and "error" not in out.lower()
+        notes.append(f"dcgmi dmon -e 1001 rc={rc}: {out.splitlines()[0] if out else ''}")
     else:
         notes.append("dcgmi binary not found in PATH")
 
@@ -183,15 +207,17 @@ def run_hardware_calibration(
     del src_gpu, dst_gpu
     torch.cuda.empty_cache()
 
-    # 2. Sustained FP16 GEMM TFLOPS under both FP32 accumulate and FP16 accumulate
+    # 2. Sustained FP16 GEMM TFLOPS under FP32 accumulate (and FP16 accumulate when supported)
     gemm_curve: list[dict[str, Any]] = []
     best_fp32_acc = 0.0
     best_fp16_acc = 0.0
+    fp16_acc_supported = hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation")
+    acc_modes = (False, True) if fp16_acc_supported else (False,)
 
-    for allow_fp16_acc in (False, True):
+    for allow_fp16_acc in acc_modes:
         prev_flag = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
         try:
-            if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+            if fp16_acc_supported:
                 torch.backends.cuda.matmul.allow_fp16_accumulation = allow_fp16_acc
             for size in matmul_sizes:
                 a = torch.randn((size, size), dtype=torch.float16, device=device)
@@ -217,7 +243,7 @@ def run_hardware_calibration(
                 del a, b
                 torch.cuda.empty_cache()
         finally:
-            if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+            if fp16_acc_supported:
                 torch.backends.cuda.matmul.allow_fp16_accumulation = prev_flag
 
     # 3. PCIe H2D/D2H bandwidth (256 MiB pinned vs pageable)
@@ -252,10 +278,19 @@ def run_hardware_calibration(
         pcie_d2h_pinned_gbs=round(compute_transfer_gbs(pcie_bytes * d2h_pin_iters, d2h_pin_s), 2),
         pcie_h2d_pageable_gbs=round(compute_transfer_gbs(pcie_bytes * h2d_page_iters, h2d_page_s), 2),
     )
+    env = collect_env_fingerprint(allow_missing_gpu=True)
     cal.to_json(output_path)
     details_path = Path(output_path).with_name("calibration_details.json")
     details_path.write_text(
-        json.dumps({"device": props.name, "gemm_curve": gemm_curve}, indent=2),
+        json.dumps(
+            {
+                "device": props.name,
+                "fp16_accumulation_supported": fp16_acc_supported,
+                "env": env.to_dict(),
+                "gemm_curve": gemm_curve,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     return cal

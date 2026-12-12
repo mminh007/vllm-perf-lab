@@ -56,7 +56,10 @@ def main(argv: list[str] | None = None) -> int:
         store = RunStore(args.results_dir)
         statuses = run_offline_experiment(args.spec, store, resume=not args.no_resume)
         ok_cnt = sum(1 for s in statuses if s.valid)
-        print(f"Completed {len(statuses)} sweep point(s): {ok_cnt} valid")
+        err_cnt = sum(1 for s in statuses if s.status == "error")
+        print(f"Completed {len(statuses)} sweep point(s): {ok_cnt} valid, {err_cnt} error")
+        if err_cnt > 0:
+            return 1
         return 0 if ok_cnt > 0 or all(s.status == "oom" for s in statuses) else 1
 
     if args.command == "calibrate":

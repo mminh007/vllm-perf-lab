@@ -12,7 +12,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 from typing import Any
 
 
@@ -55,12 +54,13 @@ class CudaEventRingBuffer:
             self.completed_ms[item.step_id] = float(item.start_ev.elapsed_time(item.end_ev))
             drained += 1
         while len(self._pending) > self.capacity:
-            # Drop oldest unqueried entry instead of calling synchronize().
             self._pending.popleft()
         return drained
 
 
 _PLUGIN_INIT_CODE = '''
+import atexit
+from collections import deque
 import json
 import os
 import time
@@ -79,72 +79,152 @@ def register_m0_spike_plugin():
     if getattr(EngineCore, "_m0_spike_patched", False):
         return
 
-    orig_init = EngineCore.__init__
+    buffered = []
 
-    def wrapped_init(self, *args, **kwargs):
-        orig_init(self, *args, **kwargs)
-        scheduler = getattr(self, "scheduler", None)
+    def _flush():
+        if buffered:
+            with open(trace_file, "a", encoding="utf-8") as fh:
+                for row in buffered:
+                    fh.write(json.dumps(row) + "\\n")
+            buffered.clear()
+
+    atexit.register(_flush)
+
+    def _ensure_instance_wrapped(core):
+        scheduler = getattr(core, "scheduler", None)
         if scheduler is not None and not getattr(scheduler, "_m0_wrapped", False):
             orig_schedule = scheduler.schedule
             step_counter = {"n": 0}
+
             def wrapped_schedule(*s_args, **s_kwargs):
                 t0 = time.perf_counter_ns()
                 res = orig_schedule(*s_args, **s_kwargs)
                 dt_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
                 step_counter["n"] += 1
-                with open(trace_file, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"step": step_counter["n"], "schedule_cpu_ms": round(dt_ms, 4)}) + "\\n")
+                buffered.append({"step": step_counter["n"], "schedule_cpu_ms": round(dt_ms, 4)})
                 return res
+
             scheduler.schedule = wrapped_schedule
             scheduler._m0_wrapped = True
 
-    EngineCore.__init__ = wrapped_init
+        executor = getattr(core, "model_executor", None)
+        driver_worker = getattr(executor, "driver_worker", None) if executor else None
+        model_runner = getattr(driver_worker, "model_runner", None) if driver_worker else None
+        if model_runner is not None and not getattr(model_runner, "_m0_runner_wrapped", False):
+            import torch
+            orig_exec = model_runner.execute_model
+            pending = deque()
+            runner_step = {"n": 0}
+
+            def wrapped_execute(*e_args, **e_kwargs):
+                stream = torch.cuda.current_stream()
+                s_ev = torch.cuda.Event(enable_timing=True)
+                e_ev = torch.cuda.Event(enable_timing=True)
+                s_ev.record(stream)
+                out = orig_exec(*e_args, **e_kwargs)
+                e_ev.record(stream)
+                runner_step["n"] += 1
+                pending.append((runner_step["n"], s_ev, e_ev))
+                while pending and pending[0][2].query():
+                    sid, sev, eev = pending.popleft()
+                    buffered.append({"gpu_step": sid, "gpu_forward_ms": round(float(sev.elapsed_time(eev)), 4)})
+                return out
+
+            model_runner.execute_model = wrapped_execute
+            model_runner._m0_runner_wrapped = True
+
+    orig_step = EngineCore.step
+
+    def wrapped_step(self, *args, **kwargs):
+        _ensure_instance_wrapped(self)
+        return orig_step(self, *args, **kwargs)
+
+    EngineCore.step = wrapped_step
+
+    if hasattr(EngineCore, "step_with_batch_queue"):
+        orig_sbq = EngineCore.step_with_batch_queue
+
+        def wrapped_sbq(self, *args, **kwargs):
+            _ensure_instance_wrapped(self)
+            return orig_sbq(self, *args, **kwargs)
+
+        EngineCore.step_with_batch_queue = wrapped_sbq
+
     EngineCore._m0_spike_patched = True
 '''
 
 
+def _run_ring_buffer_subprocess() -> bool:
+    """Validate CudaEventRingBuffer in an isolated child process so parent holds no CUDA ctx."""
+    code = (
+        "import torch\n"
+        "from scripts.m0_enginecore_spike import CudaEventRingBuffer\n"
+        "ring = CudaEventRingBuffer(capacity=32)\n"
+        "a = torch.randn((1024, 1024), dtype=torch.float16, device='cuda:0')\n"
+        "for i in range(16):\n"
+        "    ring.record_pair(i, lambda: torch.matmul(a, a))\n"
+        "torch.cuda.synchronize()\n"
+        "ring.drain_ready()\n"
+        "assert len(ring.completed_ms) == 16\n"
+        "print('RING_OK=1')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    return proc.returncode == 0 and "RING_OK=1" in proc.stdout
+
+
 def _run_spike_probe(model: str, out_path: Path) -> dict[str, Any]:
-    """Execute M0 EngineCore V1 plugin and overhead check on a live GPU."""
+    """Execute M0 EngineCore V1 plugin and overhead check across isolated GPU subprocesses."""
     import torch  # type: ignore[import-not-found]
-    from vllm import LLM, SamplingParams  # type: ignore[import-not-found]
+    import vllm  # type: ignore[import-not-found]
 
     report: dict[str, Any] = {
-        "vllm_version": __import__("vllm").__version__,
+        "vllm_version": vllm.__version__,
         "torch_version": torch.__version__,
         "model": model,
         "general_plugins_loaded": False,
         "scheduler_instance_wrapped": False,
+        "model_runner_cuda_events_recorded": False,
         "steps_recorded": 0,
         "cuda_event_ring_buffer_ok": False,
+        "async_scheduling_supported": False,
+        "scheduler_cls_supported": False,
         "baseline_s": None,
         "traced_s": None,
         "overhead_pct": None,
     }
 
-    # 1. Verify CudaEventRingBuffer works without torch.cuda.synchronize inside step loop
-    ring = CudaEventRingBuffer(capacity=32)
-    a = torch.randn((1024, 1024), dtype=torch.float16, device="cuda:0")
-    for step_idx in range(16):
-        ring.record_pair(step_idx, lambda: torch.matmul(a, a))
-    torch.cuda.synchronize()
-    ring.drain_ready()
-    report["cuda_event_ring_buffer_ok"] = len(ring.completed_ms) == 16
+    # Check EngineArgs capabilities without touching CUDA in parent
+    try:
+        from vllm.engine.arg_utils import EngineArgs  # type: ignore[import-not-found]
 
-    # 2. Measure baseline throughput without plugin trace
-    prompts = ["Explain roofline model in one short sentence."] * 4
-    params = SamplingParams(ignore_eos=True, max_tokens=32, temperature=0.0)
+        fields = getattr(EngineArgs, "__dataclass_fields__", {})
+        report["async_scheduling_supported"] = "async_scheduling" in fields
+        report["scheduler_cls_supported"] = "scheduler_cls" in fields
+    except Exception:
+        pass
 
-    t0 = time.perf_counter()
-    llm_base = LLM(model=model, max_model_len=512, enforce_eager=False)
-    llm_base.generate(prompts, params, use_tqdm=False)
-    t_base_start = time.perf_counter()
-    llm_base.generate(prompts, params, use_tqdm=False)
-    baseline_s = time.perf_counter() - t_base_start
-    report["baseline_s"] = round(baseline_s, 4)
-    del llm_base
-    torch.cuda.empty_cache()
+    # 1. Subprocess ring-buffer check
+    report["cuda_event_ring_buffer_ok"] = _run_ring_buffer_subprocess()
 
-    # 3. Install temporary entry-point distribution and launch child process to test EngineCore
+    # 2. Isolated baseline throughput measurement (child process releases all VRAM on exit)
+    base_code = (
+        "import time; from vllm import LLM, SamplingParams\n"
+        f"llm = LLM(model={model!r}, max_model_len=512)\n"
+        "params = SamplingParams(ignore_eos=True, max_tokens=32, temperature=0.0)\n"
+        "prompts = ['Explain roofline model in one short sentence.'] * 4\n"
+        "llm.generate(prompts, params, use_tqdm=False)\n"
+        "t0 = time.perf_counter()\n"
+        "llm.generate(prompts, params, use_tqdm=False)\n"
+        "print('BASE_S=' + str(round(time.perf_counter() - t0, 4)))\n"
+    )
+    base_proc = subprocess.run([sys.executable, "-c", base_code], capture_output=True, text=True, check=False)
+    baseline_s: float | None = None
+    for line in base_proc.stdout.splitlines():
+        if line.startswith("BASE_S="):
+            baseline_s = float(line.split("=", 1)[1])
+            report["baseline_s"] = baseline_s
+
+    # 3. Traced child process with temporary vllm.general_plugins distribution
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         pkg_dir = tmp_dir / "m0_spike_plugin"
@@ -158,7 +238,7 @@ def _run_spike_probe(model: str, out_path: Path) -> dict[str, Any]:
             encoding="utf-8",
         )
         trace_out = tmp_dir / "steps.jsonl"
-        child_code = (
+        traced_code = (
             "import time; from vllm import LLM, SamplingParams\n"
             f"llm = LLM(model={model!r}, max_model_len=512)\n"
             "params = SamplingParams(ignore_eos=True, max_tokens=32, temperature=0.0)\n"
@@ -172,17 +252,18 @@ def _run_spike_probe(model: str, out_path: Path) -> dict[str, Any]:
         env["PYTHONPATH"] = f"{tmp_dir}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
         env["VLLM_LAB_M0_TRACE_OUT"] = str(trace_out)
 
-        proc = subprocess.run([sys.executable, "-c", child_code], env=env, capture_output=True, text=True, check=False)
+        proc = subprocess.run([sys.executable, "-c", traced_code], env=env, capture_output=True, text=True, check=False)
         if trace_out.exists():
             lines = [ln for ln in trace_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
             report["general_plugins_loaded"] = True
             report["scheduler_instance_wrapped"] = any("schedule_cpu_ms" in ln for ln in lines)
-            report["steps_recorded"] = len(lines)
+            report["model_runner_cuda_events_recorded"] = any("gpu_forward_ms" in ln for ln in lines)
+            report["steps_recorded"] = sum(1 for ln in lines if "schedule_cpu_ms" in ln)
         for line in proc.stdout.splitlines():
             if line.startswith("TRACED_S="):
                 traced_s = float(line.split("=", 1)[1])
                 report["traced_s"] = traced_s
-                if baseline_s > 0:
+                if baseline_s and baseline_s > 0:
                     report["overhead_pct"] = round(((traced_s - baseline_s) / baseline_s) * 100.0, 2)
         if proc.returncode != 0:
             report["child_stderr"] = proc.stderr[-500:]

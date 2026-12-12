@@ -12,6 +12,7 @@ def test_sprint01_experiment_specs_are_valid_and_fp16_is_vram_safe() -> None:
     assert b1.mode == "offline"
     assert b1.engine_args["max_model_len"] <= 4096
     assert b1.engine_args["max_num_seqs"] <= 32
+    assert b1.engine_args.get("enable_prefix_caching") is False
     assert len(expand_sweep(b1)) >= 6
 
 

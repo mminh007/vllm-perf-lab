@@ -24,9 +24,12 @@ OfflinePointWorker = Callable[[SweepPoint, int, int], list[RequestRecord]]
 
 _OOM_SIGNATURES = (
     "cuda out of memory",
+    "cuda error: out of memory",
     "outofmemoryerror",
     "cublas_status_alloc_failed",
     "failed to allocate memory for kv cache",
+    "no available memory for the cache blocks",
+    "available kv cache memory",
 )
 
 
@@ -63,35 +66,37 @@ def _execute_vllm_in_process(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
     rng = random.Random(42)
 
-    def _make_prompts(tag: int) -> list[dict[str, list[int]]]:
-        # Distinct high-range token IDs prevent accidental prefix-cache hits across repeats.
+    def _make_prompts() -> list[dict[str, list[int]]]:
+        # Distinct high-range token IDs prevent accidental prefix-cache hits across calls.
         return [
             {"prompt_token_ids": [rng.randint(1000, 100_000) for _ in range(prompt_len)]}
-            for idx in range(num_requests)
+            for _ in range(num_requests)
         ]
 
     ttft_params = SamplingParams(ignore_eos=True, max_tokens=1, temperature=0.0)
     full_params = SamplingParams(ignore_eos=True, max_tokens=output_len, temperature=0.0)
 
     try:
-        for w_idx in range(warmup):
-            llm.generate(_make_prompts(w_idx), full_params, use_tqdm=False)
+        for _ in range(warmup):
+            llm.generate(_make_prompts(), full_params, use_tqdm=False)
 
         records: list[dict[str, Any]] = []
         for r_idx in range(repeats):
-            prompts = _make_prompts(1000 + r_idx)
+            prompts_ttft = _make_prompts()
+            prompts_full = _make_prompts()
 
             t0 = time.monotonic_ns()
-            llm.generate(prompts, ttft_params, use_tqdm=False)
+            llm.generate(prompts_ttft, ttft_params, use_tqdm=False)
             t_first = time.monotonic_ns()
 
             t_gen_start = time.monotonic_ns()
-            llm.generate(prompts, full_params, use_tqdm=False)
+            llm.generate(prompts_full, full_params, use_tqdm=False)
             t_end = time.monotonic_ns()
 
             ttft_ms = (t_first - t0) / 1_000_000.0
             e2e_ms = (t_end - t_gen_start) / 1_000_000.0
             tpot_ms = max(0.0, e2e_ms - ttft_ms) / max(1, output_len - 1)
+            first_tok_ns = min(t_end, t_gen_start + (t_first - t0))
 
             for req_idx in range(num_requests):
                 records.append(
@@ -102,7 +107,7 @@ def _execute_vllm_in_process(payload: dict[str, Any]) -> list[dict[str, Any]]:
                             prompt_tokens=prompt_len,
                             output_tokens=output_len,
                             start_mono_ns=t_gen_start,
-                            first_token_mono_ns=t_gen_start + (t_first - t0),
+                            first_token_mono_ns=first_tok_ns,
                             end_mono_ns=t_end,
                             ttft_ms=ttft_ms,
                             tpot_ms=tpot_ms,
@@ -173,6 +178,10 @@ def run_offline_experiment(
     spec = load_spec(spec_file)
     if spec.mode != "offline":
         raise ValueError(f"Expected mode='offline', got '{spec.mode}'")
+    if spec.id in {"0.1", "0.2"} or spec.model in {"calibration-microbench", "capability-probe"}:
+        raise ValueError(
+            f"Experiment '{spec.id}' is a hardware calibration/probe spec; run `vllm-lab calibrate` or `vllm-lab probe` instead."
+        )
 
     points = expand_sweep(spec)
     worker = worker_fn or _subprocess_vllm_worker

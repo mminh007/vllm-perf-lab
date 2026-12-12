@@ -52,6 +52,10 @@ def test_benign_idle_and_app_clock_bits_do_not_flag_hardware_throttled() -> None
     assert not benign.hardware_throttled
     assert "gpu_idle" in benign.active_reasons
 
+    power_cap_only = decode_throttle_reasons(THROTTLE_SW_POWER_CAP)
+    assert not power_cap_only.hardware_throttled
+    assert "sw_power_cap" in power_cap_only.active_reasons
+
     severe = decode_throttle_reasons(THROTTLE_GPU_IDLE | THROTTLE_HW_THERMAL | THROTTLE_SW_POWER_CAP)
     assert severe.hardware_throttled
     assert "hw_thermal_slowdown" in severe.active_reasons

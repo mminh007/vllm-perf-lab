@@ -80,3 +80,67 @@ def test_throttled_gpu_marks_run_invalid(tmp_path: Path) -> None:
         worker_fn=ok_worker,
     )
     assert all(s.status == "throttled" and not s.valid for s in statuses)
+
+
+def test_vllm_v1_kv_cache_oom_strings_are_classified_as_oom() -> None:
+    from lab.runners.offline import is_oom_error
+
+    assert is_oom_error("ValueError: No available memory for the cache blocks")
+    assert is_oom_error("Requested KV cache size is larger than the available KV cache memory")
+    assert is_oom_error("RuntimeError: CUDA error: out of memory")
+
+
+def test_execute_vllm_in_process_uses_distinct_prompts_for_ttft_and_full_decode(monkeypatch) -> None:
+    import sys
+    import types
+    from lab.runners.offline import _execute_vllm_in_process
+
+    seen_prompts: list[list[int]] = []
+
+    class FakeLLM:
+        def __init__(self, model: str, **kwargs) -> None:
+            pass
+
+        def generate(self, prompts, sampling_params, use_tqdm: bool = False):
+            seen_prompts.append(list(prompts[0]["prompt_token_ids"]))
+            return []
+
+    class FakeSamplingParams:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.LLM = FakeLLM
+    fake_vllm.SamplingParams = FakeSamplingParams
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+
+    records = _execute_vllm_in_process(
+        {
+            "model": "dummy",
+            "engine_args": {},
+            "workload": {"prompt_len": 16, "output_len": 8, "num_requests": 1},
+            "warmup": 0,
+            "repeats": 1,
+        }
+    )
+    assert len(seen_prompts) == 2
+    assert seen_prompts[0] != seen_prompts[1]
+    assert len(records) == 1
+
+
+def test_cli_run_returns_nonzero_when_any_point_errors(tmp_path: Path, monkeypatch) -> None:
+    from lab.cli import main
+    from lab.store import RunStatus
+
+    spec_path = _write_two_point_spec(tmp_path)
+
+    def fake_run(sp, store, resume=True, **kwargs):
+        return [
+            RunStatus("p00", "ok", True, False, None, 1),
+            RunStatus("p01", "error", False, False, "boom", 0),
+        ]
+
+    monkeypatch.setattr("lab.cli.run_offline_experiment", fake_run)
+    rc = main(["run", str(spec_path), "--results-dir", str(tmp_path / "results")])
+    assert rc == 1
+

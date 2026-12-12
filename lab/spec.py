@@ -87,8 +87,8 @@ def load_spec(path: Path) -> ExperimentSpec:
     return ExperimentSpec.model_validate(raw)
 
 
-def _make_run_id(index: int, params: dict[str, Any]) -> str:
-    payload = json.dumps(params, sort_keys=True, default=str)
+def _make_run_id(index: int, config_payload: dict[str, Any]) -> str:
+    payload = json.dumps(config_payload, sort_keys=True, default=str)
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
     return f"p{index:02d}_{digest}"
 
@@ -96,9 +96,14 @@ def _make_run_id(index: int, params: dict[str, Any]) -> str:
 def expand_sweep(spec: ExperimentSpec) -> list[SweepPoint]:
     """Expand `spec.sweep` into deterministic Cartesian `SweepPoint` entries."""
     if not spec.sweep:
+        effective = {
+            "model": spec.model,
+            "engine_args": dict(spec.engine_args),
+            "workload": spec.workload.model_dump(),
+        }
         return [
             SweepPoint(
-                run_id=_make_run_id(0, {}),
+                run_id=_make_run_id(0, effective),
                 index=0,
                 params={},
                 merged_engine_args=dict(spec.engine_args),
@@ -134,9 +139,14 @@ def expand_sweep(spec: ExperimentSpec) -> list[SweepPoint]:
                 engine_args[key] = value
 
         merged_workload = WorkloadSpec.model_validate(workload_data)
+        effective = {
+            "model": model,
+            "engine_args": engine_args,
+            "workload": merged_workload.model_dump(),
+        }
         points.append(
             SweepPoint(
-                run_id=_make_run_id(index, params),
+                run_id=_make_run_id(index, effective),
                 index=index,
                 params=params,
                 merged_engine_args=engine_args,

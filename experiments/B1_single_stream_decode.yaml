@@ -8,6 +8,7 @@ engine_args:
   max_num_seqs: 16
   max_num_batched_tokens: 2048
   gpu_memory_utilization: 0.90
+  enable_prefix_caching: false
 sweep:
   model:
     - Qwen/Qwen2.5-7B-Instruct

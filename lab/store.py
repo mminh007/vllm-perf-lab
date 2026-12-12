@@ -138,6 +138,9 @@ class RunStore:
         """Write spec copy, env fingerprint, point metadata, Parquet tables, and `status.json`."""
         target = self.run_dir(exp_id, point.run_id)
         target.mkdir(parents=True, exist_ok=True)
+        status_path = target / "status.json"
+        if status_path.exists():
+            status_path.unlink()
 
         (target / "spec.yaml").write_text(spec_yaml_text, encoding="utf-8")
         (target / "env.json").write_text(json.dumps(env.to_dict(), indent=2), encoding="utf-8")

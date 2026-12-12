@@ -73,3 +73,32 @@ def test_store_roundtrip_and_resume_rules(tmp_path: Path) -> None:
         RunStatus(run_id="p_oom", status="oom", valid=False, throttled=False, error_message="CUDA out of memory", repeats_completed=0),
     )
     assert store.should_skip_on_resume("A1", "p_oom")
+
+    # 5. Recorded "error" run, missing Parquet artifact, or corrupt status.json -> must NOT skip
+    store.write_run(
+        "id: B1\n",
+        "B1",
+        _dummy_point("p_err"),
+        env,
+        [],
+        [],
+        RunStatus(run_id="p_err", status="error", valid=False, throttled=False, error_message="boom", repeats_completed=0),
+    )
+    assert not store.should_skip_on_resume("B1", "p_err")
+
+    ok_missing = store.write_run(
+        "id: B1\n",
+        "B1",
+        _dummy_point("p_missing_pq"),
+        env,
+        [req],
+        [],
+        RunStatus(run_id="p_missing_pq", status="ok", valid=True, throttled=False, error_message=None, repeats_completed=1),
+    )
+    (ok_missing / "requests.parquet").unlink()
+    assert not store.should_skip_on_resume("B1", "p_missing_pq")
+
+    corrupt_dir = store.run_dir("B1", "p_corrupt")
+    corrupt_dir.mkdir(parents=True)
+    (corrupt_dir / "status.json").write_text("{not-json", encoding="utf-8")
+    assert not store.should_skip_on_resume("B1", "p_corrupt")

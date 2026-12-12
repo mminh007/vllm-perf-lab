@@ -38,3 +38,16 @@ def test_capability_probe_runs_safely_without_nvidia_tools(tmp_path: Path) -> No
     assert out.exists()
     assert isinstance(rep.nsys_available, bool)
     assert isinstance(rep.ncu_counters_permitted, bool)
+
+
+def test_m0_spike_uses_enginecore_step_hook_and_zero_sync_ring_buffer() -> None:
+    import ast
+
+    spike_src = Path("scripts/m0_enginecore_spike.py").read_text(encoding="utf-8")
+    assert "EngineCore.step" in spike_src
+    assert "atexit.register" in spike_src
+    assert "subprocess.run" in spike_src
+    tree = ast.parse(spike_src)
+    ring_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CudaEventRingBuffer")
+    attrs = [n.attr for n in ast.walk(ring_cls) if isinstance(n, ast.Attribute)]
+    assert "synchronize" not in attrs
