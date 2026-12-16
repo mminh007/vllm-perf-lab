@@ -55,12 +55,13 @@ def test_m0_spike_uses_enginecore_step_hook_and_zero_sync_ring_buffer() -> None:
     assert "synchronize" not in attrs
 
 
-def test_capability_probe_uses_sys_executable_for_ncu_probe(monkeypatch) -> None:
+def test_capability_probe_uses_sys_executable_for_ncu_probe(tmp_path: Path, monkeypatch) -> None:
     import sys
     import lab.calibration as cal_mod
 
     seen_cmds: list[list[str]] = []
 
+    monkeypatch.setattr(cal_mod, "_NVIDIA_PARAMS_PATH", tmp_path / "missing_nvidia_params")
     monkeypatch.setattr(cal_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "ncu" else None)
 
     def fake_run_cmd(cmd: list[str], timeout_s: float = 15.0) -> tuple[int, str]:

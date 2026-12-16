@@ -15,6 +15,9 @@ from lab.env_fingerprint import collect_env_fingerprint
 from lab.prediction import HardwareCalibration
 
 
+_NVIDIA_PARAMS_PATH = Path("/proc/driver/nvidia/params")
+
+
 class GpuUnavailableError(RuntimeError):
     """Raised when CUDA calibration is invoked without an active GPU runtime."""
 
@@ -80,7 +83,7 @@ def probe_capabilities(output_path: Path | None = None) -> CapabilityReport:
     if ncu_available:
         # Check kernel profiling parameter directly and test live counter collection if Python+CUDA exist.
         rm_admin_only = None
-        params_path = Path("/proc/driver/nvidia/params")
+        params_path = _NVIDIA_PARAMS_PATH
         if params_path.exists():
             for line in params_path.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if "RmProfilingAdminOnly" in line:
