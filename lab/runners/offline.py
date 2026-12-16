@@ -187,10 +187,21 @@ def run_offline_experiment(
     worker = worker_fn or _subprocess_vllm_worker
     statuses: list[RunStatus] = []
 
-    for point in points:
+    total_points = len(points)
+    for idx, point in enumerate(points, start=1):
         if resume and store.should_skip_on_resume(spec.id, point.run_id):
-            statuses.append(store.read_status(store.run_dir(spec.id, point.run_id)))
+            cached = store.read_status(store.run_dir(spec.id, point.run_id))
+            print(
+                f"[{idx}/{total_points}] {point.run_id} ({point.model}, L={point.merged_workload.prompt_len}) -> skipped ({cached.status})",
+                flush=True,
+            )
+            statuses.append(cached)
             continue
+
+        print(
+            f"[{idx}/{total_points}] {point.run_id} ({point.model}, L={point.merged_workload.prompt_len}) running...",
+            flush=True,
+        )
 
         anchor = ClockAnchor.capture()
         env = collect_env_fingerprint(backend=nvml_backend, allow_missing_gpu=True, anchor=anchor)
@@ -249,6 +260,10 @@ def run_offline_experiment(
             requests=requests,
             gpu_samples=samples,
             status=run_status,
+        )
+        print(
+            f"[{idx}/{total_points}] {point.run_id} -> {run_status.status} (valid={run_status.valid}, repeats={run_status.repeats_completed})",
+            flush=True,
         )
         statuses.append(run_status)
 
