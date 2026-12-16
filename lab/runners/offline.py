@@ -235,9 +235,20 @@ def run_offline_experiment(
                     error_msg = str(exc)
 
         samples: list[NvmlSample] = poller.samples if poller is not None else []
-        throttled = env.throttle.hardware_throttled or (
-            poller.had_hardware_throttle if poller is not None else False
-        )
+        if requests and samples:
+            t_start = min(r.start_mono_ns for r in requests)
+            t_end = max(r.end_mono_ns for r in requests)
+            active_samples = [s for s in samples if t_start <= s.mono_ns <= t_end]
+            if active_samples:
+                throttled = any(s.hardware_throttled for s in active_samples)
+            else:
+                throttled = env.throttle.hardware_throttled or any(
+                    s.hardware_throttled for s in samples
+                )
+        else:
+            throttled = env.throttle.hardware_throttled or (
+                poller.had_hardware_throttle if poller is not None else False
+            )
         if status_kind == "ok" and throttled:
             status_kind = "throttled"
             valid = False

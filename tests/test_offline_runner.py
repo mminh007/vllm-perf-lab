@@ -144,3 +144,43 @@ def test_cli_run_returns_nonzero_when_any_point_errors(tmp_path: Path, monkeypat
     rc = main(["run", str(spec_path), "--results-dir", str(tmp_path / "results")])
     assert rc == 1
 
+
+def test_warmup_only_throttle_does_not_invalidate_clean_active_window(tmp_path: Path) -> None:
+    import time
+
+    spec_path = tmp_path / "single.yaml"
+    spec_path.write_text(
+        """
+id: B1_active_window
+question: q
+hypothesis: h
+mode: offline
+model: Qwen/Qwen2.5-7B-Instruct
+workload:
+  prompt_len: 128
+  output_len: 64
+  num_requests: 1
+  concurrency: 1
+repeats: 1
+warmup: 1
+""",
+        encoding="utf-8",
+    )
+    store = RunStore(tmp_path / "results")
+    # 1st call (env fingerprint) + 2nd call (poller during warmup) see thermal throttle;
+    # subsequent poller samples during active window are clean (idle/normal).
+    backend = FakeNvmlBackend([THROTTLE_HW_THERMAL, THROTTLE_HW_THERMAL, THROTTLE_GPU_IDLE, THROTTLE_GPU_IDLE])
+
+    def timed_worker(point, warmup: int, repeats: int) -> list[RequestRecord]:
+        time.sleep(0.15)  # Warmup period where poller sees THROTTLE_HW_THERMAL
+        t_start = time.monotonic_ns()
+        time.sleep(0.25)  # Active measurement period where poller sees THROTTLE_GPU_IDLE
+        t_end = time.monotonic_ns()
+        return [RequestRecord("r0", 0, 128, 64, t_start, t_start + 1_000_000, t_end, 1.0, 5.2, 250.0)]
+
+    statuses = run_offline_experiment(spec_path, store, nvml_backend=backend, worker_fn=timed_worker)
+    assert len(statuses) == 1
+    assert statuses[0].status == "ok"
+    assert statuses[0].valid is True
+    assert statuses[0].throttled is False
+

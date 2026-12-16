@@ -54,12 +54,19 @@ class ThrottleReport:
     hardware_throttled: bool
 
 
+_KNOWN_THROTTLE_BITS = sum(bit for bit, _ in _THROTTLE_BIT_NAMES)
+
+
 def decode_throttle_reasons(bitmask: int) -> ThrottleReport:
     """Decode an NVML throttle bitmask into named reasons and hardware throttle flag."""
-    reasons = [name for bit, name in _THROTTLE_BIT_NAMES if (bitmask & bit) != 0]
-    hw_throttled = (bitmask & HARDWARE_THROTTLE_MASK) != 0
+    mask = int(bitmask)
+    reasons = [name for bit, name in _THROTTLE_BIT_NAMES if (mask & bit) != 0]
+    unknown = mask & ~_KNOWN_THROTTLE_BITS
+    if unknown:
+        reasons.append(f"unknown_0x{unknown:x}")
+    hw_throttled = (mask & HARDWARE_THROTTLE_MASK) != 0
     return ThrottleReport(
-        bitmask=int(bitmask),
+        bitmask=mask,
         active_reasons=reasons,
         hardware_throttled=hw_throttled,
     )

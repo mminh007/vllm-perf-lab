@@ -98,28 +98,46 @@ def generate_experiment_report(
         bw_pct = None
         mean_clk = None
         mean_pwr = None
+        max_temp_c = None
         peak_vram_gib = None
+        active_window: tuple[int, int] | None = None
 
-        if status.status == "ok" and (rdir / "requests.parquet").exists():
+        if (rdir / "requests.parquet").exists():
             req_tbl = store.read_requests_table(rdir)
-            tpots = [float(x) for x in req_tbl.column("tpot_ms").to_pylist()]
-            ttfts = [float(x) for x in req_tbl.column("ttft_ms").to_pylist()]
-            if tpots:
-                meas_median = statistics.median(tpots)
-                meas_p95 = _percentile(tpots, 95.0)
-                ttft_median = statistics.median(ttfts)
-                if pred is not None and meas_median > 0:
-                    achieved_bw = (pred.bytes_moved / (meas_median / 1000.0)) / 1e9
-                    bw_pct = (achieved_bw / cal.vram_bw_gbs) * 100.0
+            if req_tbl.num_rows > 0:
+                starts = [int(x) for x in req_tbl.column("start_mono_ns").to_pylist()]
+                ends = [int(x) for x in req_tbl.column("end_mono_ns").to_pylist()]
+                active_window = (min(starts), max(ends))
+                if status.status == "ok":
+                    tpots = [float(x) for x in req_tbl.column("tpot_ms").to_pylist()]
+                    ttfts = [float(x) for x in req_tbl.column("ttft_ms").to_pylist()]
+                    if tpots:
+                        meas_median = statistics.median(tpots)
+                        meas_p95 = _percentile(tpots, 95.0)
+                        ttft_median = statistics.median(ttfts)
+                        if pred is not None and meas_median > 0:
+                            achieved_bw = (pred.bytes_moved / (meas_median / 1000.0)) / 1e9
+                            bw_pct = (achieved_bw / cal.vram_bw_gbs) * 100.0
 
         if (rdir / "gpu.parquet").exists():
             gpu_tbl = store.read_gpu_table(rdir)
             if gpu_tbl.num_rows > 0:
+                monos = [int(x) for x in gpu_tbl.column("mono_ns").to_pylist()]
                 clks = [float(x) for x in gpu_tbl.column("sm_clock_mhz").to_pylist()]
                 pwrs = [float(x) for x in gpu_tbl.column("power_w").to_pylist()]
+                temps = [int(x) for x in gpu_tbl.column("temp_c").to_pylist()]
                 vrams = [float(x) for x in gpu_tbl.column("vram_used_bytes").to_pylist()]
-                mean_clk = statistics.mean(clks)
-                mean_pwr = statistics.mean(pwrs)
+
+                if active_window is not None:
+                    t_lo, t_hi = active_window
+                    idx = [i for i, t in enumerate(monos) if t_lo <= t <= t_hi]
+                else:
+                    idx = []
+                sel = idx if idx else list(range(len(monos)))
+
+                mean_clk = statistics.mean(clks[i] for i in sel)
+                mean_pwr = statistics.mean(pwrs[i] for i in sel)
+                max_temp_c = max(temps[i] for i in sel)
                 peak_vram_gib = max(vrams) / (1024**3)
 
         err_pct = None
@@ -144,6 +162,7 @@ def generate_experiment_report(
                 "bw_pct": bw_pct,
                 "mean_clk": mean_clk,
                 "mean_pwr": mean_pwr,
+                "max_temp_c": max_temp_c,
                 "peak_vram_gib": peak_vram_gib,
             }
         )
@@ -204,8 +223,9 @@ def generate_experiment_report(
     )
     for r in rows:
         if r["mean_clk"] is not None:
+            temp_s = f", Nhiệt độ đỉnh `{r['max_temp_c']} °C`" if r["max_temp_c"] is not None else ""
             lines.append(
-                f"- `{r['run_id']}`: SM clock TB `{r['mean_clk']:.0f} MHz`, Power TB `{r['mean_pwr']:.1f} W`, VRAM đỉnh `{r['peak_vram_gib']:.2f} GiB`"
+                f"- `{r['run_id']}`: SM clock TB `{r['mean_clk']:.0f} MHz`, Power TB `{r['mean_pwr']:.1f} W`{temp_s}, VRAM đỉnh `{r['peak_vram_gib']:.2f} GiB`"
             )
     lines.extend(
         [
