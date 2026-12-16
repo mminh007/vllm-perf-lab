@@ -22,7 +22,7 @@ flowchart LR
 |---|---|---|
 | Experiment Spec (`experiments/*.yaml`) | Inbound | Pydantic-validated `ExperimentSpec` + Cartesian `expand_sweep` |
 | Hardware Calibration (`results/0.1/calibration.json`) | Internal | Sustained VRAM BW, FP32-acc & FP16-acc GEMM TFLOPS, PCIe pinned/pageable BW |
-| GPU & Host Telemetry | Inbound | `EnvFingerprint` + 10 Hz `NvmlPoller` (`nvml.gpu_parquet`) on shared `ClockAnchor` |
+| GPU & Host Telemetry | Inbound | `EnvFingerprint` + 10 Hz `NvmlPoller` (`gpu.parquet`) on shared `ClockAnchor` |
 | Subprocess Worker Boundary | Internal | Fresh child `python -m lab.runners.offline --worker-payload` isolating CUDA OOMs |
 | Published Reports (`reports/*.md`) | Outbound | 7-section Predict-vs-Measured Markdown + optional Matplotlib PNG figures |
 

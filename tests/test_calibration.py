@@ -46,8 +46,29 @@ def test_m0_spike_uses_enginecore_step_hook_and_zero_sync_ring_buffer() -> None:
     spike_src = Path("scripts/m0_enginecore_spike.py").read_text(encoding="utf-8")
     assert "EngineCore.step" in spike_src
     assert "atexit.register" in spike_src
+    assert "signal.SIGTERM" in spike_src
+    assert "_drain_ready()" in spike_src
     assert "subprocess.run" in spike_src
     tree = ast.parse(spike_src)
     ring_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CudaEventRingBuffer")
     attrs = [n.attr for n in ast.walk(ring_cls) if isinstance(n, ast.Attribute)]
     assert "synchronize" not in attrs
+
+
+def test_capability_probe_uses_sys_executable_for_ncu_probe(monkeypatch) -> None:
+    import sys
+    import lab.calibration as cal_mod
+
+    seen_cmds: list[list[str]] = []
+
+    monkeypatch.setattr(cal_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "ncu" else None)
+
+    def fake_run_cmd(cmd: list[str], timeout_s: float = 15.0) -> tuple[int, str]:
+        seen_cmds.append(list(cmd))
+        return 0, "sm__cycles_elapsed.sum 12345"
+
+    monkeypatch.setattr(cal_mod, "_run_cmd", fake_run_cmd)
+    rep = probe_capabilities(output_path=None)
+    assert rep.ncu_available is True
+    assert rep.ncu_counters_permitted is True
+    assert any(sys.executable in cmd for cmd in seen_cmds)

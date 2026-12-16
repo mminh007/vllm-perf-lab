@@ -63,6 +63,7 @@ import atexit
 from collections import deque
 import json
 import os
+import signal
 import time
 from pathlib import Path
 
@@ -80,8 +81,18 @@ def register_m0_spike_plugin():
         return
 
     buffered = []
+    pending_events = deque()
+    max_pending = 128
+
+    def _drain_ready():
+        while pending_events and pending_events[0][2].query():
+            sid, sev, eev = pending_events.popleft()
+            buffered.append({"gpu_step": sid, "gpu_forward_ms": round(float(sev.elapsed_time(eev)), 4)})
+        while len(pending_events) > max_pending:
+            pending_events.popleft()
 
     def _flush():
+        _drain_ready()
         if buffered:
             with open(trace_file, "a", encoding="utf-8") as fh:
                 for row in buffered:
@@ -89,6 +100,22 @@ def register_m0_spike_plugin():
             buffered.clear()
 
     atexit.register(_flush)
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum, frame):
+        try:
+            _flush()
+        finally:
+            if callable(prev_sigterm):
+                prev_sigterm(signum, frame)
+            else:
+                raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except Exception:
+        pass
 
     def _ensure_instance_wrapped(core):
         scheduler = getattr(core, "scheduler", None)
@@ -102,6 +129,8 @@ def register_m0_spike_plugin():
                 dt_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
                 step_counter["n"] += 1
                 buffered.append({"step": step_counter["n"], "schedule_cpu_ms": round(dt_ms, 4)})
+                if len(buffered) >= 16:
+                    _flush()
                 return res
 
             scheduler.schedule = wrapped_schedule
@@ -113,7 +142,6 @@ def register_m0_spike_plugin():
         if model_runner is not None and not getattr(model_runner, "_m0_runner_wrapped", False):
             import torch
             orig_exec = model_runner.execute_model
-            pending = deque()
             runner_step = {"n": 0}
 
             def wrapped_execute(*e_args, **e_kwargs):
@@ -124,10 +152,10 @@ def register_m0_spike_plugin():
                 out = orig_exec(*e_args, **e_kwargs)
                 e_ev.record(stream)
                 runner_step["n"] += 1
-                pending.append((runner_step["n"], s_ev, e_ev))
-                while pending and pending[0][2].query():
-                    sid, sev, eev = pending.popleft()
-                    buffered.append({"gpu_step": sid, "gpu_forward_ms": round(float(sev.elapsed_time(eev)), 4)})
+                pending_events.append((runner_step["n"], s_ev, e_ev))
+                _drain_ready()
+                if len(buffered) >= 16:
+                    _flush()
                 return out
 
             model_runner.execute_model = wrapped_execute
@@ -156,6 +184,7 @@ def register_m0_spike_plugin():
 
 def _run_ring_buffer_subprocess() -> bool:
     """Validate CudaEventRingBuffer in an isolated child process so parent holds no CUDA ctx."""
+    repo_root = Path(__file__).resolve().parent.parent
     code = (
         "import torch\n"
         "from scripts.m0_enginecore_spike import CudaEventRingBuffer\n"
@@ -168,7 +197,16 @@ def _run_ring_buffer_subprocess() -> bool:
         "assert len(ring.completed_ms) == 16\n"
         "print('RING_OK=1')\n"
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     return proc.returncode == 0 and "RING_OK=1" in proc.stdout
 
 

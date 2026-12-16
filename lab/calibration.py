@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -96,7 +97,7 @@ def probe_capabilities(output_path: Path | None = None) -> CapabilityReport:
                     "sm__cycles_elapsed.sum",
                     "--launch-count",
                     "1",
-                    "python3",
+                    sys.executable,
                     "-c",
                     "import torch; a=torch.ones(64,64,device='cuda'); torch.matmul(a,a)",
                 ]
@@ -120,14 +121,17 @@ def probe_capabilities(output_path: Path | None = None) -> CapabilityReport:
         import pynvml  # type: ignore[import-untyped]
 
         pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-        cur_limit = pynvml.nvmlDeviceGetPowerManagementLimit(handle)
         try:
-            pynvml.nvmlDeviceSetPowerManagementLimit(handle, cur_limit)
-            power_writable = True
-            notes.append("NVML power management limit is writable")
-        except Exception as exc:
-            notes.append(f"NVML power limit read-only: {exc}")
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            cur_limit = pynvml.nvmlDeviceGetPowerManagementLimit(handle)
+            try:
+                pynvml.nvmlDeviceSetPowerManagementLimit(handle, cur_limit)
+                power_writable = True
+                notes.append("NVML power management limit is writable")
+            except Exception as exc:
+                notes.append(f"NVML power limit read-only: {exc}")
+        finally:
+            pynvml.nvmlShutdown()
     except Exception as exc:
         notes.append(f"NVML unavailable during capability probe: {exc}")
 
@@ -222,8 +226,9 @@ def run_hardware_calibration(
             for size in matmul_sizes:
                 a = torch.randn((size, size), dtype=torch.float16, device=device)
                 b = torch.randn((size, size), dtype=torch.float16, device=device)
+                c = torch.empty((size, size), dtype=torch.float16, device=device)
                 iters, elapsed = _measure_sustained_loop(
-                    lambda: torch.matmul(a, b),
+                    lambda: torch.matmul(a, b, out=c),
                     warmup_s=warmup_s,
                     sustained_s=sustained_seconds,
                 )
@@ -240,7 +245,7 @@ def run_hardware_calibration(
                     best_fp16_acc = max(best_fp16_acc, tflops)
                 else:
                     best_fp32_acc = max(best_fp32_acc, tflops)
-                del a, b
+                del a, b, c
                 torch.cuda.empty_cache()
         finally:
             if fp16_acc_supported:
